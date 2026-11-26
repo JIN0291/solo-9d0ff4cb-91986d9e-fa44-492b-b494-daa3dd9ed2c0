@@ -38,6 +38,52 @@ CREATE TABLE IF NOT EXISTS field_owner (
 
 CREATE INDEX IF NOT EXISTS idx_field_owner_manager
     ON field_owner (deployment, manager);
+
+-- Simulated registry: which digest each image reference currently points to.
+CREATE TABLE IF NOT EXISTS registry_image (
+    reference  TEXT PRIMARY KEY,
+    digest     TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- Simulated registry: digests that can actually be downloaded.
+CREATE TABLE IF NOT EXISTS registry_blob (
+    digest     TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- Node-local image cache: reference -> digest pointer on one node.
+CREATE TABLE IF NOT EXISTS node_image (
+    node         TEXT NOT NULL,
+    reference    TEXT NOT NULL,
+    digest       TEXT NOT NULL,
+    pulled_at    TEXT NOT NULL,
+    rehearsal_id INTEGER,
+    PRIMARY KEY (node, reference)
+) WITHOUT ROWID;
+
+-- Node-local content cache: digests already downloaded on one node.
+CREATE TABLE IF NOT EXISTS node_blob (
+    node         TEXT NOT NULL,
+    digest       TEXT NOT NULL,
+    pulled_at    TEXT NOT NULL,
+    rehearsal_id INTEGER,
+    PRIMARY KEY (node, digest)
+) WITHOUT ROWID;
+
+-- Audit log of pull rehearsals; id order is the serialized execution order.
+CREATE TABLE IF NOT EXISTS pull_rehearsal (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    deployment   TEXT NOT NULL,
+    node         TEXT NOT NULL,
+    pod_started  INTEGER NOT NULL,
+    request_json TEXT NOT NULL,
+    result_json  TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pull_rehearsal_node
+    ON pull_rehearsal (node, id);
 """
 
 

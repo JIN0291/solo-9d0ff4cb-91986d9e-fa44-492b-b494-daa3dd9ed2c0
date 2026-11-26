@@ -5,7 +5,11 @@ It exercises:
 1. co-management, partial exit, last-owner deletion;
 2. conflict listing, whole-claim rejection, and explicit takeover;
 3. concurrent same-value claims (no lost owners);
-4. a concurrent takeover vs. conflicting change (latest committed state).
+4. a concurrent takeover vs. conflicting change (latest committed state);
+5. pull rehearsals: container order, pull sources, node-cache reuse;
+6. tag re-pointing: IfNotPresent keeps the cached digest, Always pulls new;
+7. partial pull failures (missing reference, undownloadable digest);
+8. concurrent pull rehearsals on one node (serializable rounds).
 
 Usage:
     python scripts/verify_flow.py [base_url]
@@ -13,6 +17,7 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import threading
@@ -64,6 +69,33 @@ def post_claim(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
 def get_state(deployment: str) -> tuple[int, dict[str, Any]]:
     query = urllib.parse.urlencode({"deployment": deployment})
     return request("GET", f"/state?{query}")
+
+
+def digest_of(seed: str) -> str:
+    return "sha256:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def put_registry_image(
+    reference: str, digest: str, downloadable: bool = True
+) -> tuple[int, dict[str, Any]]:
+    return request(
+        "PUT",
+        "/registry/images",
+        {"reference": reference, "digest": digest, "downloadable": downloadable},
+    )
+
+
+def run_rehearsal(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    return request("POST", "/pull-rehearsals", body)
+
+
+def get_node_cache(node: str) -> tuple[int, dict[str, Any]]:
+    return request("GET", f"/nodes/{urllib.parse.quote(node)}/cache")
+
+
+def get_rehearsal_history(node: str) -> tuple[int, dict[str, Any]]:
+    query = urllib.parse.urlencode({"node": node, "limit": 200})
+    return request("GET", f"/pull-rehearsals?{query}")
 
 
 def wait_for_health() -> None:
@@ -477,12 +509,363 @@ def verify_concurrent_takeover_conflict() -> None:
     )
 
 
+def verify_pull_rehearsal_basics() -> None:
+    dep = f"pull-{uuid.uuid4().hex[:8]}"
+    node = f"node-{uuid.uuid4().hex[:8]}"
+    print(f"\n== pull rehearsal basics: {dep} on {node} ==")
+
+    web_ref = "registry.example/web:1.27.0"
+    sidecar_ref = "registry.example/sidecar:2.0"
+    web_digest = digest_of(f"web-{dep}")
+    sidecar_digest = digest_of(f"sidecar-{dep}")
+
+    status, created = post_claim(
+        {
+            "manager": "app",
+            "deployment": dep,
+            "images": {"web": web_ref, "sidecar": sidecar_ref},
+        }
+    )
+    check("pull fixture claim created", status == 200, (status, created))
+    put_registry_image(web_ref, web_digest)
+    put_registry_image(sidecar_ref, sidecar_digest)
+
+    status, first = run_rehearsal(
+        {
+            "deployment": dep,
+            "node": node,
+            "policies": {"web": "IfNotPresent", "sidecar": "Always"},
+        }
+    )
+    containers = first.get("containers", [])
+    check(
+        "first rehearsal pulls every container",
+        status == 200 and first.get("pod_started") is True,
+        (status, first),
+    )
+    check(
+        "containers are tried in container-name order",
+        [c.get("container") for c in containers] == ["sidecar", "web"],
+        containers,
+    )
+    check(
+        "cold node downloads both images",
+        all(c.get("source") == "download" and c.get("downloaded") for c in containers)
+        and {c.get("container"): c.get("digest") for c in containers}
+        == {"web": web_digest, "sidecar": sidecar_digest},
+        containers,
+    )
+    check(
+        "response embeds registry snapshot and node cache",
+        first.get("registry", {}).get("images", {}).get(web_ref) == web_digest
+        and web_digest in first.get("registry", {}).get("downloadable_digests", [])
+        and first.get("node_cache", {}).get("images", {}).get(web_ref)
+        == web_digest,
+        first,
+    )
+
+    status, cache = get_node_cache(node)
+    check(
+        "node cache persists reference pointers and digests",
+        status == 200
+        and cache.get("images")
+        == {web_ref: web_digest, sidecar_ref: sidecar_digest}
+        and sorted(cache.get("digests", []))
+        == sorted([web_digest, sidecar_digest]),
+        (status, cache),
+    )
+
+    status, second = run_rehearsal(
+        {
+            "deployment": dep,
+            "node": node,
+            "policies": {"web": "IfNotPresent", "sidecar": "Always"},
+        }
+    )
+    sources = {c.get("container"): c.get("source") for c in second.get("containers", [])}
+    check(
+        "second round reuses node cache without downloads",
+        status == 200
+        and sources == {"web": "node-cache", "sidecar": "node-digest-cache"}
+        and not any(c.get("downloaded") for c in second.get("containers", [])),
+        (status, second),
+    )
+
+
+def verify_tag_repoint() -> None:
+    dep = f"repoint-{uuid.uuid4().hex[:8]}"
+    node = f"node-{uuid.uuid4().hex[:8]}"
+    print(f"\n== tag re-point: {dep} on {node} ==")
+
+    ref = "registry.example/web:1.27.0"
+    old_digest = digest_of(f"old-{dep}")
+    new_digest = digest_of(f"new-{dep}")
+
+    post_claim({"manager": "app", "deployment": dep, "images": {"web": ref}})
+    put_registry_image(ref, old_digest)
+    run_rehearsal(
+        {"deployment": dep, "node": node, "policies": {"web": "IfNotPresent"}}
+    )
+
+    status, repoint = put_registry_image(ref, new_digest)
+    check(
+        "registry reports the re-point",
+        status == 200
+        and repoint.get("repointed") is True
+        and repoint.get("previous_digest") == old_digest,
+        (status, repoint),
+    )
+
+    status, cached_round = run_rehearsal(
+        {"deployment": dep, "node": node, "policies": {"web": "IfNotPresent"}}
+    )
+    container = cached_round.get("containers", [{}])[0]
+    check(
+        "IfNotPresent keeps the cached old digest after re-point",
+        status == 200
+        and container.get("digest") == old_digest
+        and container.get("source") == "node-cache"
+        and container.get("registry_lookup") is False,
+        (status, cached_round),
+    )
+
+    status, always_round = run_rehearsal(
+        {"deployment": dep, "node": node, "policies": {"web": "Always"}}
+    )
+    container = always_round.get("containers", [{}])[0]
+    check(
+        "Always picks up the re-pointed new digest",
+        status == 200
+        and container.get("digest") == new_digest
+        and container.get("source") == "download",
+        (status, always_round),
+    )
+
+    status, cache = get_node_cache(node)
+    check(
+        "node cache keeps both digests and re-points the reference",
+        status == 200
+        and cache.get("images", {}).get(ref) == new_digest
+        and sorted(cache.get("digests", [])) == sorted([old_digest, new_digest]),
+        (status, cache),
+    )
+
+
+def verify_pull_partial_failure() -> None:
+    dep = f"pullfail-{uuid.uuid4().hex[:8]}"
+    node = f"node-{uuid.uuid4().hex[:8]}"
+    print(f"\n== pull partial failure: {dep} on {node} ==")
+
+    good_ref = "registry.example/good:1"
+    broken_ref = "registry.example/broken:1"
+    ghost_ref = "registry.example/ghost:1"
+    good_digest = digest_of(f"good-{dep}")
+    broken_digest = digest_of(f"broken-{dep}")
+
+    post_claim(
+        {
+            "manager": "app",
+            "deployment": dep,
+            "images": {
+                "good": good_ref,
+                "broken": broken_ref,
+                "ghost": ghost_ref,
+            },
+        }
+    )
+    put_registry_image(good_ref, good_digest)
+    put_registry_image(broken_ref, broken_digest, downloadable=False)
+    # ghost_ref intentionally never registered.
+
+    status, result = run_rehearsal(
+        {"deployment": dep, "node": node, "default_policy": "Always"}
+    )
+    by_container = {c.get("container"): c for c in result.get("containers", [])}
+    check(
+        "any container failure means the pod cannot start",
+        status == 200 and result.get("pod_started") is False,
+        (status, result),
+    )
+    check(
+        "undownloadable digest and missing reference fail with reasons",
+        by_container.get("broken", {}).get("failure", {}).get("code")
+        == "digest_not_downloadable"
+        and by_container.get("broken", {}).get("digest") == broken_digest
+        and by_container.get("ghost", {}).get("failure", {}).get("code")
+        == "reference_not_found",
+        by_container,
+    )
+    check(
+        "successful pulls stay in the node cache despite pod failure",
+        by_container.get("good", {}).get("status") == "pulled"
+        and result.get("node_cache", {}).get("images", {}).get(good_ref)
+        == good_digest,
+        result.get("node_cache"),
+    )
+
+    # Fix the broken digest; the next round reuses good's cache and downloads
+    # only the previously failed image.
+    request("PUT", "/registry/blobs", {"digest": broken_digest})
+    status, retry = run_rehearsal(
+        {
+            "deployment": dep,
+            "node": node,
+            "policies": {
+                "good": "IfNotPresent",
+                "broken": "Always",
+                "ghost": "IfNotPresent",
+            },
+        }
+    )
+    retry_by_container = {c.get("container"): c for c in retry.get("containers", [])}
+    check(
+        "retry downloads only the fixed image, good hits node cache",
+        status == 200
+        and retry_by_container.get("good", {}).get("source") == "node-cache"
+        and retry_by_container.get("broken", {}).get("source") == "download"
+        and retry_by_container.get("ghost", {}).get("status") == "failed",
+        (status, retry),
+    )
+
+
+def verify_pull_request_validation() -> None:
+    dep = f"pullval-{uuid.uuid4().hex[:8]}"
+    print(f"\n== pull request validation: {dep} ==")
+
+    status, unknown = run_rehearsal(
+        {"deployment": dep, "node": "n1", "default_policy": "Always"}
+    )
+    check(
+        "unknown deployment returns 404",
+        status == 404 and unknown.get("code") == "deployment_not_found",
+        (status, unknown),
+    )
+
+    post_claim({"manager": "app", "deployment": dep, "replicas": 2})
+    status, no_images = run_rehearsal(
+        {"deployment": dep, "node": "n1", "default_policy": "Always"}
+    )
+    check(
+        "deployment without images returns 409",
+        status == 409 and no_images.get("code") == "no_merged_images",
+        (status, no_images),
+    )
+
+    post_claim(
+        {
+            "manager": "app",
+            "deployment": dep,
+            "images": {"web": "registry.example/web:1", "db": "registry.example/db:1"},
+        }
+    )
+    status, missing = run_rehearsal(
+        {"deployment": dep, "node": "n1", "policies": {"web": "Always"}}
+    )
+    check(
+        "containers without a policy are listed in 409",
+        status == 409
+        and missing.get("code") == "missing_pull_policies"
+        and missing.get("missing_containers") == ["db"],
+        (status, missing),
+    )
+
+    status, bad_policy = run_rehearsal(
+        {"deployment": dep, "node": "n1", "policies": {"web": "Never", "db": "Always"}}
+    )
+    check("policy outside IfNotPresent/Always is rejected", status == 422, bad_policy)
+
+    status, bad_digest = put_registry_image("registry.example/web:1", "not-a-digest")
+    check("malformed digest is rejected", status == 422, bad_digest)
+
+
+def verify_concurrent_pull_rehearsals() -> None:
+    dep = f"pullrace-{uuid.uuid4().hex[:8]}"
+    node = f"node-{uuid.uuid4().hex[:8]}"
+    print(f"\n== concurrent pull rehearsals: {dep} on {node} ==")
+
+    ref = "registry.example/web:1.0"
+    digest = digest_of(f"race-{dep}")
+    post_claim({"manager": "app", "deployment": dep, "images": {"web": ref}})
+    put_registry_image(ref, digest)
+
+    rehearsal_count = 6
+    barrier = threading.Barrier(rehearsal_count)
+
+    def submit(index: int) -> tuple[int, dict[str, Any]]:
+        barrier.wait(timeout=10)
+        policy = "Always" if index % 2 == 0 else "IfNotPresent"
+        return run_rehearsal(
+            {"deployment": dep, "node": node, "policies": {"web": policy}}
+        )
+
+    with ThreadPoolExecutor(max_workers=rehearsal_count) as pool:
+        results = list(pool.map(submit, range(rehearsal_count)))
+
+    bodies = [body for _, body in results]
+    check(
+        "all concurrent rehearsals succeed and start the pod",
+        all(status == 200 for status, _ in results)
+        and all(body.get("pod_started") for body in bodies),
+        results,
+    )
+    downloads = sum(
+        1 for body in bodies if body.get("containers", [{}])[0].get("downloaded")
+    )
+    check(
+        "exactly one concurrent round downloads the digest",
+        downloads == 1,
+        [body.get("containers", [{}])[0].get("source") for body in bodies],
+    )
+    check(
+        "every round resolves the same digest",
+        all(
+            body.get("containers", [{}])[0].get("digest") == digest
+            for body in bodies
+        ),
+        bodies,
+    )
+
+    ids = sorted(body.get("rehearsal_id") for body in bodies)
+    check(
+        "round ids are unique so rounds serialize",
+        len(set(ids)) == rehearsal_count,
+        ids,
+    )
+
+    status, history = get_rehearsal_history(node)
+    rounds = history.get("rehearsals", [])
+    check(
+        "history replays rounds in a serial order with cache state",
+        status == 200
+        and len(rounds) == rehearsal_count
+        and [r.get("rehearsal_id") for r in rounds] == ids
+        and all(
+            digest in r.get("node_cache", {}).get("digests", []) for r in rounds
+        ),
+        (status, history),
+    )
+
+    status, cache = get_node_cache(node)
+    check(
+        "final node cache holds the reference pointer and digest",
+        status == 200
+        and cache.get("images", {}).get(ref) == digest
+        and cache.get("digests") == [digest],
+        (status, cache),
+    )
+
+
 def main() -> int:
     wait_for_health()
     verify_co_management_and_exit()
     verify_conflict_and_takeover()
     verify_concurrent_same_value_claims()
     verify_concurrent_takeover_conflict()
+    verify_pull_rehearsal_basics()
+    verify_tag_repoint()
+    verify_pull_partial_failure()
+    verify_pull_request_validation()
+    verify_concurrent_pull_rehearsals()
 
     print("\n" + "=" * 72)
     if failures:
